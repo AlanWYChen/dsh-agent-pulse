@@ -40,7 +40,7 @@ const safePattern = (pattern, value) => {
 
 export function initState(header = {}, inheritedEventCount = 0) {
   return {
-    version: 8,
+    version: 9,
     agentId: String(header.agentId ?? header.id ?? header.sessionId ?? 'agent'),
     sessionId: String(header.sessionId ?? header.id ?? 'agent'),
     origin: typeof header.origin === 'string' ? header.origin : null,
@@ -502,6 +502,18 @@ function callMetadata(event, config, state) {
           : nativePreview(a.description, 100) || 'Delegated task',
     };
 
+  // Agent Teams spawns return only a member target, not a child session id. The
+  // child identity arrives later in a `team/member`/`subagent/catalog` event, so
+  // retain the spawn intent (turn + label) until then.
+  if (name === 'spawn_teammate')
+    return {
+      kind: 'team-spawn',
+      turn: d.turn ?? null,
+      files: [],
+      name: typeof a.name === 'string' ? a.name : undefined,
+      label: nativePreview(a.description, 100) || 'Delegated task',
+    };
+
   if (name === 'bash') {
     const runs = commandRuns(a.command);
     if (runs)
@@ -892,6 +904,104 @@ function nativePreview(value, limit) {
     : '';
 }
 
+const TEAM_SPAWN_KIND = 'team-spawn';
+const MAX_TEAM_INTENTS = 32;
+
+// Team spawn descriptions are previews bounded to 100 chars; the durable
+// subagent/catalog label keeps the full text, so accept a clipped prefix.
+function sameTeamLabel(intent, label) {
+  if (typeof intent?.label !== 'string' || !intent.label) return false;
+  if (typeof label !== 'string' || !label) return false;
+  return (
+    intent.label === label ||
+    (intent.label.length >= 100 && label.startsWith(intent.label))
+  );
+}
+
+// Find and consume the spawn intent behind an Agent Teams child identity. Pending
+// intents are preferred while the spawn tool call is still open; retained intents
+// cover a tool result that arrived before the member/catalog event.
+function takeTeamIntent(state, match) {
+  for (const [key, call] of Object.entries(state.pending || {})) {
+    if (call?.kind === TEAM_SPAWN_KIND && !call.paired && match(call))
+      return { key, intent: call, fromPending: true };
+  }
+  const retained = (state._teamSpawns || []).find((item) => match(item));
+  return retained ? { key: retained.id, intent: retained } : null;
+}
+
+function ensureDelegatedCard(next, event, turn) {
+  const id = `outcome:${String(turn ?? 'unknown')}`;
+  let card = next.cards.find((item) => item.id === id);
+  if (!card) {
+    card = baseCard(next, event, id, 'outcome', []);
+    card._turn = turn ?? null;
+    card.title = 'Delegated work';
+    card.summary =
+      'Delegated task results will appear here as they become available.';
+    // Only a card created for the delegation may be synthesized from child
+    // reports; an existing turn card keeps its own edits/tests/narrative.
+    card._delegatedActivity = true;
+    next.cards.push(card);
+  }
+  return card;
+}
+
+function addTeamAssignment(next, event, { id, turn, callSeq, label, childId }) {
+  if (typeof childId !== 'string' || !childId) return null;
+  if (
+    (next.assignments || []).some(
+      (item) => item.kind === 'team' && item.childSessionId === childId,
+    )
+  )
+    return null;
+  const assignment = {
+    id: typeof id === 'string' && id ? id : `team:${childId}`,
+    parentSessionId: next.sessionId,
+    parentCardId: `outcome:${String(turn ?? 'unknown')}`,
+    parentTurn: turn ?? null,
+    callSeq: Number.isSafeInteger(callSeq) ? callSeq : event.seq,
+    childSessionId: childId,
+    label: nativePreview(label, 100) || 'Delegated task',
+    kind: 'team',
+    status: 'accepted',
+  };
+  if ((next.assignments || []).length >= MAX_PENDING)
+    next._assignmentsTruncated = true;
+  next.assignments = [...(next.assignments || []), assignment].slice(
+    -MAX_PENDING,
+  );
+  addEvidence(
+    ensureDelegatedCard(next, event, turn),
+    event,
+    'Delegated team member accepted',
+  );
+  return assignment;
+}
+
+// Consume a matched spawn intent and record the child identity. The intent is
+// consumed even when the assignment already exists, so a repeated member/catalog
+// row can never resurrect a stale intent.
+function linkTeamChild(state, event, taken, childId) {
+  const next = JSON.parse(JSON.stringify(state));
+  if (taken.fromPending)
+    next.pending[taken.key] = { ...next.pending[taken.key], paired: true };
+  else
+    next._teamSpawns = (next._teamSpawns || []).filter(
+      (item) => item.id !== taken.key,
+    );
+  next.watermark = event.seq;
+  next.seen = [...next.seen, event.seq].slice(-MAX_DEDUPE);
+  addTeamAssignment(next, event, {
+    id: taken.key,
+    turn: taken.intent.turn,
+    callSeq: taken.intent.callSeq,
+    label: taken.intent.label,
+    childId,
+  });
+  return next;
+}
+
 export function reportedSummary(card, state) {
   const report = card._reportedResult;
   const task = state.taskLabel;
@@ -1110,6 +1220,37 @@ export function reduceEvent(state, event, config = {}) {
     };
   }
 
+  if (event.type === 'team/member') {
+    const data = event.data || {};
+    const member = data.member;
+    if (
+      data.teamId !== state.sessionId ||
+      !member ||
+      member.provider !== 'spawn' ||
+      member.phase !== 'provisioning' ||
+      typeof member.id !== 'string' ||
+      !member.id
+    )
+      return state;
+
+    const taken = takeTeamIntent(
+      state,
+      (intent) =>
+        (typeof member.name === 'string' && intent.name === member.name) ||
+        sameTeamLabel(intent, member.description),
+    );
+    return taken ? linkTeamChild(state, event, taken, member.id) : state;
+  }
+
+  if (event.type === 'subagent/catalog') {
+    const data = event.data || {};
+    if (typeof data.childId !== 'string' || !data.childId) return state;
+    const taken = takeTeamIntent(state, (intent) =>
+      sameTeamLabel(intent, data.label),
+    );
+    return taken ? linkTeamChild(state, event, taken, data.childId) : state;
+  }
+
   if (!['tool/call', 'tool/result'].includes(event.type)) return state;
 
   const data = event.data || {};
@@ -1231,6 +1372,23 @@ export function reduceEvent(state, event, config = {}) {
   next.completed = [...next.completed, key].slice(-MAX_DEDUPE);
   next.seen = [...next.seen, event.seq].slice(-MAX_DEDUPE);
   next.watermark = event.seq;
+
+  // The Agent Teams spawn result carries no child identity. Keep the intent until
+  // the matching team/member or subagent/catalog event arrives.
+  if (call.kind === TEAM_SPAWN_KIND) {
+    if (!call.paired)
+      next._teamSpawns = [
+        ...(next._teamSpawns || []),
+        {
+          id: key,
+          turn: call.turn,
+          label: call.label,
+          name: call.name,
+          callSeq: call.callSeq,
+        },
+      ].slice(-MAX_TEAM_INTENTS);
+    return next;
+  }
 
   const text = textOf(data),
     failed = toolFailed(data, text);

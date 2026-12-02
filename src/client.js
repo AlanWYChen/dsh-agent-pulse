@@ -799,6 +799,18 @@ window.__ModuleLoader__.load({
           );
       const subtaskCount =
         linkedTasks.length + inferredGroups.length + unlinkedTasks.length;
+      // Groups are the disclosure count; the cards inside them explain why one
+      // group can expand into many outcomes. Dedupe shared child references.
+      const subtaskCards = new Set();
+      for (const task of linkedTasks)
+        for (const child of Array.isArray(task.cards) ? task.cards : [])
+          subtaskCards.add(
+            JSON.stringify([child.sourceSessionId || task.sessionId, child.id]),
+          );
+      for (const group of inferredGroups)
+        for (const row of group.rows)
+          subtaskCards.add(JSON.stringify([row.sessionId, row.card.id]));
+      const subtaskCardCount = subtaskCards.size;
 
       const [summaryRequest, setSummaryRequest] = React.useState(null);
       const summaryRef = React.useRef(null);
@@ -807,6 +819,7 @@ window.__ModuleLoader__.load({
       const summarySnapshot = JSON.stringify([
         card.summaryStatus,
         card.summary,
+        card.summaryUpdatedAt ?? null,
       ]);
 
       React.useEffect(
@@ -855,6 +868,9 @@ window.__ModuleLoader__.load({
               'in_progress',
               'busy',
               'unavailable',
+              'insufficient',
+              'rejected',
+              'reported',
             ].includes(value?.status)
           )
             throw new Error(t('summaryRequestError'));
@@ -1102,11 +1118,27 @@ window.__ModuleLoader__.load({
                         ? t('summaryBusy')
                         : summaryAction.status === 'unavailable'
                           ? t('unavailable')
-                          : summaryAction.status === 'ready'
-                            ? t('summaryReady')
-                            : '',
-                summaryAction.reason && ` ${summaryAction.reason}`,
+                          : summaryAction.status === 'insufficient'
+                            ? summaryAction.reason || t('insufficient')
+                            : summaryAction.status === 'rejected'
+                              ? summaryAction.reason || t('summaryFailed')
+                              : summaryAction.status === 'reported'
+                                ? summaryAction.reason || t('summaryReady')
+                                : summaryAction.status === 'ready'
+                                  ? t('summaryReady')
+                                  : '',
+                summaryAction.reason &&
+                  !['insufficient', 'rejected', 'reported'].includes(
+                    summaryAction.status,
+                  ) &&
+                  ` ${summaryAction.reason}`,
               ),
+          ),
+        ['failed', 'error'].includes(card.summaryStatus) &&
+          h(
+            'p',
+            { className: 'aai-muted', role: 'status' },
+            t('summaryFailed'),
           ),
         h(TestHistory, {
           runs: card.testRuns,
@@ -1121,18 +1153,6 @@ window.__ModuleLoader__.load({
           openResource,
           t,
         }),
-        ['queued', 'pending', 'running'].includes(card.summaryStatus) &&
-          h('p', { className: 'aai-muted', role: 'status' }, t('pending')),
-        ['unavailable', 'rejected', 'disabled'].includes(card.summaryStatus) &&
-          h('p', { className: 'aai-muted', role: 'status' }, t('unavailable')),
-        card.summaryStatus === 'insufficient' &&
-          h('p', { className: 'aai-muted', role: 'status' }, t('insufficient')),
-        ['failed', 'error'].includes(card.summaryStatus) &&
-          h(
-            'p',
-            { className: 'aai-muted', role: 'status' },
-            t('summaryFailed'),
-          ),
         subtaskCount > 0 &&
           h(
             'details',
@@ -1145,6 +1165,10 @@ window.__ModuleLoader__.load({
               'summary',
               null,
               `${t(subtaskCount === 1 ? 'subtask' : 'subtasks')} (${subtaskCount})`,
+              subtaskCardCount > 0 &&
+                ` · ${subtaskCardCount} ${t(
+                  subtaskCardCount === 1 ? 'outcome' : 'outcomes',
+                )}`,
             ),
             linkedTasks.map((task) => {
               const path = [...taskPath, task.label || t('unavailable')];

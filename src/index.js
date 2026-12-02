@@ -152,7 +152,7 @@ export async function apply(ctx, config) {
 
   ctx.sessionProjections.register({
     key: PROJECTION_KEY,
-    stateVersion: 8,
+    stateVersion: 9,
     stateSchema: z.json(),
     init: initState,
     apply: (state, event) => reduceEvent(state, event, config),
